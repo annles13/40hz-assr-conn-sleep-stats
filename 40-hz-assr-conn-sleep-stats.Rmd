@@ -1,0 +1,371 @@
+---
+title: "ASSR conn analysis - gamma"
+author: "annles13"
+date: "2025-03-05"
+output:
+  pdf_document: default
+---
+
+
+## Libraries
+```{r libraries, echo=FALSE}
+# Load necessary libraries
+library(lme4)
+library(lmerTest)
+library(EMAtools)
+library(emmeans)
+library(dplyr)
+library(tidyverse)
+library(stringr)
+library(gtsummary)
+library(gt)
+library(effectsize)
+library(purrr)
+library(car)
+
+# Data Import and Export
+library(readxl)
+library(openxlsx)
+library(readODS)
+library(rmatio)
+library(reshape)
+library(webshot2)
+```
+
+## Options, threshold parameters and clean workspace
+```{r Options and clear workspace}
+rm(list = ls())
+
+options(digits=2)
+options(scipen = 999)
+```
+
+## Data Import and Data Transfromation
+```{r}
+### DATA IMPORT
+# Set working directory and import data
+path = setwd("/your/path/to/data/") 
+N1_gamma <- read_excel("gamma_N1_click40.xlsx")
+N2_gamma <- read_excel("gamma_N2_click40.xlsx")
+N3_gamma  <- read_excel("gamma_N3_click40.xlsx")
+REM_gamma  <- read_excel("gamma_REM_click40.xlsx")
+W_gamma <- read_excel("gamma_W_click40.xlsx")
+data_frames_gamma <- list(N1_gamma = N1_gamma, N2_gamma = N2_gamma, N3_gamma = N3_gamma, REM_gamma = REM_gamma, W_gamma = W_gamma)
+# Print the heads of all data frames
+lapply(names(data_frames_gamma), function(x) {
+  cat("Head of", x, ":\n")
+  print(head(data_frames_gamma[[x]]))
+  cat("\n")
+})
+
+### MERGING ALL DFs BY IDs
+exclude_cols <-  c("num", "group")
+remove_cols <-  function(df, cols) {
+  df[, !(colnames(df) %in% cols)]}
+merge_and_clean <- function(x, y) {
+  x <- remove_cols(x, exclude_cols)
+  y <- remove_cols(y, exclude_cols)
+  merge(x, y, by = "id", all = TRUE)}
+gamma <- Reduce(merge_and_clean, data_frames_gamma)
+gamma_orig <- gamma
+
+### CHANGING THE ORIGINAL COLNAMES
+change_cols_names <- function(gamma, replacements) {
+  for (replacement in replacements) {
+    names(gamma) <- gsub(replacement$pattern, replacement$replacement, names(gamma))
+  }
+  return(gamma)
+}
+replacements <- list(
+  list(pattern = 'N1-click40_', replacement = 'gamma_N1_click40_'),
+  list(pattern = 'N2-click40_', replacement = 'gamma_N2_click40_'),
+  list(pattern = 'N3-click40_', replacement = 'gamma_N3_click40_'),
+  list(pattern = 'REM-click40_', replacement = 'gamma_REM_click40_'),
+  list(pattern = 'W-click40_', replacement = 'gamma_W_click40_'),
+  list(pattern = '_RAC_', replacement = '_RPAC_'),
+  list(pattern = '_LAC_', replacement = '_LPAC_'),
+  list(pattern = '_RPar_', replacement = '_RpIPL_'),
+  list(pattern = '_LPar_', replacement = '_LpIPL_')
+  )
+gamma <- change_cols_names(gamma, replacements)
+
+
+### CONVERT DATA TO A LONG FORMAT
+gamma.long <- melt(gamma, id.vars = c("id"))
+gamma.long[c('band','sleep', 'sound', 'dir')] <- str_split_fixed(gamma.long$variable, '_', 4)
+gamma.long <- gamma.long[, -which(names(gamma.long) == "variable")] 
+gamma.long  <- mutate_if(gamma.long , is.character, as.factor)
+gamma.long  <-  gamma.long  %>% distinct(id, value, dir, .keep_all = TRUE) #usuwanie duplikatów
+print(names(gamma.long)) # Display modified column names
+
+### ADDING COONECTIVITY GROUP COLUMN
+feedforward <- c("LSTG_LpIPL_", "LSTG_LTPJ_", "LSTG_LaPFC_", "LSTG_LdlPFC_",
+             "LPAC_LpIPL_", "LPAC_LTPJ_", "LPAC_LaPFC_", "LPAC_LdlPFC_",
+              "RSTG_RpIPL_", "RSTG_RTPJ_", "RSTG_RaPFC_", "RSTG_RdlPFC_",
+              "RPAC_RpIPL_", "RPAC_RTPJ_", "RPAC_RaPFC_", "RPAC_RdlPFC_")
+feedback <- c("LaPFC_LPAC_", "LaPFC_LSTG_", "LdlPFC_LPAC_", "LdlPFC_LSTG_",
+               "LTPJ_LPAC_", "LTPJ_LSTG_",    "LpIPL_LPAC_", "LpIPL_LSTG_",
+               "RaPFC_RPAC_", "RaPFC_RSTG_", "RdlPFC_RPAC_", "RdlPFC_RSTG_", 
+               "RTPJ_RPAC_", "RTPJ_RSTG_",     "RpIPL_RPAC_", "RpIPL_RSTG_")
+association <- c("LdlPFC_LTPJ_", "LdlPFC_RTPJ_", "RdlPFC_LTPJ_", "RdlPFC_RTPJ_", 
+                "LdlPFC_LpIPL_", "LdlPFC_RpIPL_","RdlPFC_LpIPL_", "RdlPFC_RpIPL_",
+                "LTPJ_LdlPFC_", "RTPJ_LdlPFC_", "LTPJ_RdlPFC_", "RTPJ_RdlPFC_",
+                "LpIPL_LdlPFC_", "RpIPL_LdlPFC_","LpIPL_RdlPFC_", "RpIPL_RdlPFC_")
+gamma.long <- gamma.long %>%
+  mutate(
+    connectivity_type = case_when(
+      dir %in% feedforward  ~ "Feedforward",
+      dir %in% feedback ~ "Feedback",
+      dir %in% association ~ "Associative",
+      TRUE ~ "Other" # Default category in case something is missing
+    )
+  )
+gamma.long.orig <- gamma.long
+
+### OMITTING CONNECTIONS FROM "OTHER" GROUP
+selected_connections <- c(feedforward, feedback, association)
+# Filtrowanie dat do wybranych połączeń
+dat <- gamma.long %>%
+  filter(dir %in% selected_connections)
+```
+
+## SETTING CONTRASTS–needed to perform LMEM
+```{r}
+# Define the levels for variables
+dat$sleep <- factor(dat$sleep, levels = c("W", "N1", "N2", "N3", "REM")) 
+dat$connectivity_type <- factor(dat$connectivity_type, levels=c("Associative","Feedback","Feedforward","Other"))
+# Define contrasts
+options(contrasts=c("contr.sum", "contr.poly"))
+contrasts(dat$sleep) <- contr.treatment(5)
+contrasts(dat$sleep)
+contrasts(dat$connectivity_type)
+```
+
+
+
+#  FOR EACH DIR CONNECTION
+
+## 1. MIXED EFFECTS MODEL - all directions modelled with mixed-effects regressors
+```{r  lmer model with "bobyqa" optimizer for all connections}
+lmer_summary_bobyqa <- data.frame()
+
+for (d in unique(dat$dir)) {
+  model <- lmer(value ~ sleep + (1|id), data = dat[dat$dir == d, ],
+              control = lmerControl(optimizer = "bobyqa"))
+  cat("\n### Checking direction:", d, "###\n")
+  cat("Model class:", class(model), "\n")  # Czy to nadal "lmerModLmerTest"?
+  print(VarCorr(model))
+  model_warnings <- !is.null(summary(model)$optinfo$conv$lme4$message)  # Model warning
+   if (model_warnings) {
+    cat("⚠⚠⚠⚠Model warning detected!⚠⚠⚠⚠\n")
+  }
+  # 
+    # Extracting size effect of the conenctivity decrease in sleep stage
+  dscore <-  as.data.frame(lme.dscore(model, data = dat[dat$dir == d, ], type="lme4"))
+  dscore$d <- -dscore$d
+  # Extracting contrasts
+  emm <- tryCatch(
+    emmeans(model, pairwise ~ sleep, adjust="none"),
+    error = function(e) {
+      cat("⚠⚠⚠⚠emmeans error⚠⚠⚠⚠:", e$message, "\n")
+      return(NULL)})
+  print(emm)  # Zobacz, czy `emmeans()` działa poprawnie
+  emm_df <- as.data.frame(emm$contrasts)
+  # Extracting significance level
+  eff <- eff_size(emm, sigma = sigma(model), edf = df.residual(model))
+  eff_df <- as.data.frame(eff)
+  # Extracting contarsts of W (Wakefulness) vs. sleep stages
+  emm_df <- emm_df[grepl("^W - ", emm_df$contrast), ]
+  eff_df <- eff_df[grepl("^\\(W - ", eff_df$contrast), ]
+  # Creating dataframe with results 
+  contrast_results <- data.frame(
+    contrast = emm_df$contrast, 
+    dir = d,
+    b = round(emm_df$estimate, 3),
+    B = round(eff_df$effect.size, 2),
+    SE = round(eff_df$SE, 2),
+    upper_CI = round(eff_df$upper.CL, 2),
+    lower_CI = round(eff_df$lower.CL, 2),
+    t = round(emm_df$t.ratio, 2),
+    p = round(emm_df$p.value, 3),
+    d =  round(dscore$d, 2)
+   # model_warnings = model_warnings
+
+  )
+    # Binding results for all connectivities
+  lmer_summary_bobyqa <- rbind(lmer_summary_bobyqa, contrast_results)
+}
+# FDR-correcton within all connectivities in each of the W vs. sleep contrasts
+lmer_summary_bobyqa <- lmer_summary_bobyqa %>%
+   group_by(contrast) %>%
+   mutate(p_FDR = round(p.adjust(p, method = "fdr"), 3)) %>%
+   ungroup()
+
+lmer_summary_bobyqa <- lmer_summary_bobyqa %>%
+  mutate(
+    group = case_when(
+      dir %in% feedforward  ~ "Feedforward",
+      dir %in% feedback ~ "Feedback",
+      dir %in% association ~ "Associative",
+    )
+  )
+
+```
+
+
+## 2. FIXED EFFECTS MODEL - Directions with errors modelled with fixed-effects regressors and without error wir mixed-effects regressors
+```{r vector with problematic connections}
+problematic_dirs <- c("LPAC_LTPJ_", "LdlPFC_LTPJ_", "LdlPFC_LpIPL_", "RdlPFC_RTPJ_", 
+                      "RdlPFC_LpIPL_", "RTPJ_RSTG_", "LTPJ_LPAC_")
+```
+
+```{r fixed-effects (linear) model for problematic connections}
+
+linear_problem_conns_summary <- data.frame()
+for (d in problematic_dirs) {
+  model <- lm(value ~ sleep, data = dat[dat$dir == d, ])
+  cat("\n### Checking direction:", d, "###\n")
+  # Check the number of participants
+  model_n <- length(unique(dat$id))
+  cat("Number of unique participants:", model_n, "\n")
+    # Extract the size effect (as in LMEM above)
+      # Obtain the estimated coefficients
+    coefficients <- as.matrix(coef(model))
+      # Calculate the residual standard deviation
+    residual_sd <- sigma(model)
+      # Compute Cohen's d for the 'sleep' predictor
+    cohen_d <- as.data.frame(coefficients / residual_sd)
+    cohen_d <- cohen_d[grepl("^sleep", rownames(cohen_d)), ] 
+    cohen_d <- as.data.frame(cohen_d)# Wydobycie kontrastów
+  emm <- emmeans(model, ~ sleep)
+  emm_contrasts <- contrast(emm, method = "pairwise", adjust = "none")
+  emm_df <- as.data.frame(emm_contrasts)
+  # Extract the significance level 
+  eff <- eff_size(emm, sigma = sigma(model), edf = df.residual(model))
+  eff_df <- as.data.frame(eff)
+  # Filtracja dla kontrastów W vs. pozostałe
+  emm_df <- emm_df[grepl("^W - ", emm_df$contrast), ]
+  eff_df <- eff_df[grepl("^W - ", eff_df$contrast), ]
+  # Create dataframe with results
+  contrast_results <- data.frame(
+    contrast = emm_df$contrast, 
+    dir = d,
+    b = round(emm_df$estimate, 3),
+    B = round(eff_df$effect.size, 2),
+    SE = round(eff_df$SE, 2),
+    upper_CI = round(eff_df$upper.CL, 2),
+    lower_CI = round(eff_df$lower.CL, 2),
+    t = round(emm_df$t.ratio, 2),
+    p = round(emm_df$p.value, 3),
+    d =  round(cohen_d$cohen_d, 2),
+    n = model_n
+  )
+    # Bind the results
+  linear_problem_conns_summary <- rbind(linear_problem_conns_summary, contrast_results)
+}
+# FDR-correction (as above in FDR)
+linear_problem_conns_summary <- linear_problem_conns_summary %>%
+   group_by(contrast) %>%
+   mutate(p_FDR = round(p.adjust(p, method = "fdr"), 3)) %>%
+   ungroup()
+
+linear_problem_conns_summary <- linear_problem_conns_summary %>%
+  mutate(
+    group = case_when(
+      dir %in% feedforward  ~ "Feedforward",
+      dir %in% feedback ~ "Feedback",
+      dir %in% association ~ "Associative",
+    )
+  )
+```
+
+## 3. Binding lmer and linear models summaries into one dataframe
+```{r binding lmer and linear summaries }
+# lmer_summary_bobyqa_no_problematic <- lmer_summary_bobyqa %>%
+#   filter(!dir %in% problematic_dirs)
+# lmer_linear_summary_all <- bind_rows(lmer_summary_bobyqa_no_problematic, linear_problem_conns_summary )
+# lmer_linear_summary_all$group <- factor(
+#   lmer_linear_summary_all$group,
+#   levels = c("Associative", "Feedforward", "Feedback")
+# )
+
+lmer_summary_bobyqa_no_problematic <- lmer_summary_bobyqa %>%
+  filter(!dir %in% problematic_dirs)
+lmer_linear_summary_all <- bind_rows(lmer_summary_bobyqa_no_problematic, linear_problem_conns_summary )
+lmer_linear_summary_all$group <- factor(
+  lmer_linear_summary_all$group,
+  levels = c("Feedforward", "Feedback", "Associative")
+)
+
+
+# Filter and split the data
+contrast_tables <- lmer_linear_summary_all %>%
+  filter(p_FDR <= 0.05) %>%
+  mutate(dir = sub("^(.*)_(.*)_$", "\\1 to \\2", dir)) %>%  
+  arrange(contrast, group, dir) %>%
+  group_split(contrast)
+
+# Loop through each contrast table
+for (tbl in contrast_tables) {
+  
+  contrast_name <- unique(tbl$contrast)
+  
+  gt_tbl <- tbl %>%
+    # select(contrast, dir, group, B, SE, upper_CI, lower_CI, t, p, p_FDR) %>%
+    select(dir, group, B, SE, upper_CI, lower_CI, t, p, p_FDR) %>%
+    gt() %>%
+    tab_header(
+      title = paste0("Model Summary: Effects for Connections in Contrast ", contrast_name),
+      subtitle = "Effective Connectivity Analysis"
+    ) %>%
+    cols_label(
+      # contrast = "Contrast",
+      dir = "Direction",
+      group = "Group",
+      B = "normalized est. (B)",
+      SE = "Standard Error (SE)",
+      upper_CI = "Upper CI",
+      lower_CI = "Lower CI",
+      t = "t-ratio",
+      p = "p-value",
+      p_FDR = "p-value corr."
+    ) %>%
+    fmt_number(
+      columns = c(B, SE, upper_CI, lower_CI, t, p),
+      decimals = 2
+    ) %>%
+    cols_align(
+      align = "right",
+      columns = c(B, SE, upper_CI, lower_CI, t, p)
+    ) %>%
+    fmt(
+      columns = p,
+      fns = function(x) ifelse(x < 0.001, "<0.001", format(round(x, 3), nsmall = 3))
+    ) %>%
+    fmt(
+      columns = p_FDR,
+      fns = function(x) ifelse(x < 0.001, "<0.001", format(round(x, 3), nsmall = 3))
+    ) %>%
+    tab_style(
+      style = cell_text(weight = "bold"),
+      locations = cells_body(
+        rows = p_FDR <= 0.001,
+        columns = p_FDR
+      )
+    ) %>%
+    tab_spanner(
+      label = "Confidence Intervals",
+      columns = c(upper_CI, lower_CI)
+    ) %>%
+    tab_options(
+      table.font.size = "small",
+      heading.align = "center"
+    )
+  
+  # Save as HTML and PNG
+  file_base <- paste0("100725_linear_lmer_summary_", contrast_name)
+  gtsave(gt_tbl, paste0(file_base, ".html"))
+  gtsave(gt_tbl, paste0(file_base, ".png"))
+}
+
+```
